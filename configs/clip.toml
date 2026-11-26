@@ -1,0 +1,15 @@
+# Конфиг clip: /etc/my_gnu/clip.toml (или путь из $CLIP_CONFIG)
+#
+# system_clipboard = true — кроме $TMPDIR/clipboard, пути кладутся в настоящий
+# буфер обмена файлов: в X11 через xclip, в Wayland через wl-copy. Тогда в
+# файловом менеджере можно нажать Ctrl+V и он сам скопирует/перенесёт файлы.
+#
+# Для «вырезать» в X11 выставляется x-special/gnome-copied-files с пометкой
+# cut — Caja и Nautilus понимают это как перемещение. Wayland-протокол режим
+# «вырезать» не передаёт, там всегда копирование.
+
+system_clipboard = true
+
+# Что разрешено использовать, если сессия такая.
+wayland = true
+x11 = true

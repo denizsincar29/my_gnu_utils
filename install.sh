@@ -42,6 +42,11 @@ else
 	SHARE_DIR="$HOME/.local/share/my_gnu_utils"
 	SUDO=""
 fi
+# Переопределение каталогов (удобно для проверки установки во временный путь).
+[ -n "${MY_GNU_BIN_DIR:-}" ] && BIN_DIR="$MY_GNU_BIN_DIR"
+[ -n "${MY_GNU_ETC_DIR:-}" ] && ETC_DIR="$MY_GNU_ETC_DIR"
+[ -n "${MY_GNU_SHARE_DIR:-}" ] && SHARE_DIR="$MY_GNU_SHARE_DIR"
+
 MANIFEST="$SHARE_DIR/manifest.txt"
 TOOLS=(clip chime)
 

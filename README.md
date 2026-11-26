@@ -40,6 +40,11 @@ clip show                          # что сейчас в буфере
 
 cd /куда/надо
 clip paste                         # вставить: copy копирует, cut переносит
+
+clip config list                   # настройки
+clip config set system_clipboard true
+clip config get system_clipboard
+clip config path                   # где лежит конфиг
 ```
 
 Состояние лежит в `$TMPDIR/clipboard` (переопределяется `$CLIP_STATE`), поэтому
@@ -64,9 +69,19 @@ sudo apt upgrade | chime --scenario apt
 ```bash
 make 2>&1 | chime --chime "C4E4G4"      # ноты на каждой строке
 make 2>&1 | chime -s build -f           # и фильтровать вывод по шаблонам
-rsync ... | chime --progress            # пикать на каждом новом десятке процентов
+rsync ... | chime --progress            # хроматизм по прогрессу, A2 → A6
 chime --dry-run ...                     # печатать ноты вместо MIDI
+
+chime config list                       # настройки
+chime config set velocity 40            # тише
+chime config set progress_step 10       # пик каждые 10 %
 ```
+
+Прогресс распознаётся в трёх видах: проценты (`45%`, `45,5%`), дроби
+(`3/10`) и полоски (`[####      ]`, `[===>   ]`). Процент переводится в ноту
+линейно между `progress_from` и `progress_to`, нота звучит стаккато
+`progress_staccato_ms`; шаг настраивается `progress_step` (1, 2, 5, 10 %).
+Сценарий может включить прогресс сам: `progress = true` в его секции.
 
 Ноты: имя + октава, подряд или через пробел — `C4E4G4`, `C4 E4 G4`,
 `F#4, G#4, C5`.

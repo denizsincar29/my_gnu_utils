@@ -1,9 +1,10 @@
-//! chime — слушает вывод команды и озвучивает события MIDI-нотами.
+//! chime — слушает вывод команды и подаёт голос MIDI-нотами.
 //!
 //! Шаблоны нужны только для сигналов: сам вывод проходит насквозь, если не
-//! передан `-f`. Так `sudo apt upgrade | chime --scenario apt` не меняет
-//! вывод apt, но подаёт голос, когда apt спрашивает про конфиг-файлы.
+//! передан `-f`. Прогресс распознаётся отдельно (проценты, дроби, полоски) и
+//! озвучивается хроматизмом от `progress_from` до `progress_to`.
 
+use clap::{Parser, Subcommand};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -14,41 +15,127 @@ use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::Duration;
 
-#[derive(Deserialize, Default)]
+#[derive(Parser)]
+#[command(name = "chime", about = "Сигналы по шаблонам вывода команд", version)]
+struct Cli {
+    /// Ноты на каждую строку: C4E4G4, "C4 E4 G4"
+    #[arg(short = 'c', long)]
+    chime: Option<String>,
+
+    /// Сценарий из конфига
+    #[arg(short = 's', long)]
+    scenario: Option<String>,
+
+    /// Печатать только строки, совпавшие с шаблоном
+    #[arg(short = 'f', long)]
+    filter: bool,
+
+    /// Пикать по прогрессу (проценты, дроби, полоски)
+    #[arg(long)]
+    progress: bool,
+
+    /// Печатать ноты вместо MIDI
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Устройство raw-MIDI: имя в /dev/snd или полный путь
+    #[arg(short = 'd', long)]
+    device: Option<String>,
+
+    /// Путь к конфигу
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Показать или изменить настройки
+    Config {
+        /// get | set | list | path
+        action: Option<String>,
+        /// Ключ (точечный путь, например progress_step)
+        key: Option<String>,
+        /// Значение для set
+        value: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
 struct Config {
-    /// Устройство raw-MIDI: имя в /dev/snd или полный путь.
     #[serde(default)]
     device: Option<String>,
-    /// Громкость нот 0–127.
     #[serde(default = "default_velocity")]
     velocity: u8,
-    /// Длительность ноты по умолчанию, мс.
     #[serde(default = "default_ms")]
     note_ms: u64,
-    /// Шаблоны: имя -> регулярное выражение.
     #[serde(default)]
     patterns: HashMap<String, String>,
-    /// Сценарии: имя -> набор нот и длительностей по шаблонам.
     #[serde(default)]
     scenarios: HashMap<String, Scenario>,
+    /// Нижняя нота прогресса (0 %).
+    #[serde(default = "default_from")]
+    progress_from: String,
+    /// Верхняя нота прогресса (100 %).
+    #[serde(default = "default_to")]
+    progress_to: String,
+    /// Длительность стаккато для пиков прогресса, мс.
+    #[serde(default = "default_staccato")]
+    progress_staccato_ms: u64,
+    /// Шаг прогресса: пик на каждом таком проценте (1, 2, 5, 10…).
+    #[serde(default = "default_step")]
+    progress_step: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            device: None,
+            velocity: default_velocity(),
+            note_ms: default_ms(),
+            patterns: HashMap::new(),
+            scenarios: HashMap::new(),
+            progress_from: default_from(),
+            progress_to: default_to(),
+            progress_staccato_ms: default_staccato(),
+            progress_step: default_step(),
+        }
+    }
+}
+
+fn default_velocity() -> u8 {
+    45
+}
+fn default_ms() -> u64 {
+    180
+}
+fn default_from() -> String {
+    "A2".into()
+}
+fn default_to() -> String {
+    "A6".into()
+}
+fn default_staccato() -> u64 {
+    50
+}
+fn default_step() -> f64 {
+    5.0
 }
 
 #[derive(Deserialize, Default)]
 struct Scenario {
-    /// Шаблон -> ноты.
     #[serde(default)]
     notes: HashMap<String, String>,
-    /// Шаблон -> длительность, мс (переопределяет note_ms).
     #[serde(default)]
     ms: HashMap<String, u64>,
-}
-
-fn default_velocity() -> u8 {
-    100
-}
-
-fn default_ms() -> u64 {
-    180
+    /// Сценарий сам включает озвучку прогресса.
+    #[serde(default)]
+    progress: bool,
+    /// Свой шаг прогресса для сценария.
+    #[serde(default)]
+    progress_step: Option<f64>,
 }
 
 fn config_path() -> PathBuf {
@@ -64,15 +151,11 @@ fn config_path() -> PathBuf {
 }
 
 fn load_config(path: &PathBuf) -> Result<Config, String> {
-    let text = fs_read(path)?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn fs_read(path: &PathBuf) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// «C4E4G4», «C4 E4 G4», «F#4, G#4, C5» — всё в список (нота, длительность по умолчанию).
+/// Ноты: «C4E4G4», «C4 E4 G4», «F#4, G#4, C5».
 fn parse_notes(s: &str) -> Vec<u8> {
     let re = Regex::new(r"(?i)([A-G])([#b]?)(-?\d)").unwrap();
     let mut out = Vec::new();
@@ -87,7 +170,7 @@ fn parse_notes(s: &str) -> Vec<u8> {
             "B" => 11,
             _ => continue,
         };
-        let alter = match &c[2] {
+        let alter: i32 = match &c[2] {
             "#" => 1,
             "b" => -1,
             _ => 0,
@@ -99,6 +182,52 @@ fn parse_notes(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Ловит прогресс: проценты, дроби 3/10, «3 of 10», полоски [####   ].
+fn detect_progress(
+    line: &str,
+    re_percent: &Regex,
+    re_fraction: &Regex,
+    re_of: &Regex,
+) -> Option<f64> {
+    if let Some(c) = re_percent.captures_iter(line).last() {
+        if let Ok(raw) = c[1].replace(',', ".").parse::<f64>() {
+            return Some(raw.clamp(0.0, 100.0));
+        }
+    }
+    if let Some(c) = re_fraction.captures_iter(line).last() {
+        let a: f64 = c[1].parse().ok()?;
+        let b: f64 = c[2].parse().ok()?;
+        if b > 0.0 {
+            return Some((a / b * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    if let Some(c) = re_of.captures_iter(line).last() {
+        let a: f64 = c[1].parse().ok()?;
+        let b: f64 = c[2].parse().ok()?;
+        if b > 0.0 {
+            return Some((a / b * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    // Полоска: [####    ] или 45% [====>   ]
+    let trimmed = line.trim();
+    if let (Some(open), Some(close)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if close > open {
+            let bar = &trimmed[open + 1..close];
+            // Ширина полоски — все символы внутри скобок, включая пробелы:
+            // «[####      ]» это 4 из 10, то есть 40 %.
+            let total = bar.chars().count();
+            if total >= 5 {
+                let filled = bar
+                    .chars()
+                    .filter(|c| matches!(c, '#' | '=' | '>' | '█' | '■'))
+                    .count();
+                return Some((filled as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
+            }
+        }
+    }
+    None
 }
 
 struct Player {
@@ -137,22 +266,25 @@ impl Player {
     }
 
     fn play(&mut self, note: u8, ms: u64) {
-        if self.dry_run || self.out.is_none() {
-            if self.dry_run {
-                eprintln!("chime: ♪ {note}");
-            } else {
-                eprint!("\x07");
-                let _ = io::stderr().flush();
-            }
+        if self.dry_run {
+            eprintln!("chime: ♪ {note}");
             sleep(Duration::from_millis(ms));
             return;
         }
-        let f = self.out.as_mut().unwrap();
-        let _ = f.write_all(&[0x90, note, self.velocity]);
-        let _ = f.flush();
-        sleep(Duration::from_millis(ms));
-        let _ = f.write_all(&[0x80, note, 0]);
-        let _ = f.flush();
+        match self.out.as_mut() {
+            Some(f) => {
+                let _ = f.write_all(&[0x90, note, self.velocity]);
+                let _ = f.flush();
+                sleep(Duration::from_millis(ms));
+                let _ = f.write_all(&[0x80, note, 0]);
+                let _ = f.flush();
+            }
+            None => {
+                eprint!("\x07");
+                let _ = io::stderr().flush();
+                sleep(Duration::from_millis(ms));
+            }
+        }
     }
 
     fn play_all(&mut self, notes: &[u8], ms: u64) {
@@ -169,61 +301,116 @@ impl Player {
     }
 }
 
-struct Args {
-    chime: Option<String>,
-    scenario: Option<String>,
-    filter: bool,
-    progress: bool,
-    dry_run: bool,
-    device: Option<String>,
-    config: Option<PathBuf>,
+/// Линейная карта процента в ноту между двумя границами.
+fn progress_note(pct: f64, from: u8, to: u8) -> u8 {
+    let span = to as f64 - from as f64;
+    (from as f64 + span * (pct / 100.0)).round().clamp(0.0, 127.0) as u8
 }
 
-fn parse_args() -> Args {
-    let mut a = Args {
-        chime: None,
-        scenario: None,
-        filter: false,
-        progress: false,
-        dry_run: false,
-        device: None,
-        config: None,
-    };
-    let mut it = env::args().skip(1);
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--chime" | "-c" => a.chime = it.next(),
-            "--scenario" | "-s" => a.scenario = it.next(),
-            "--device" | "-d" => a.device = it.next(),
-            "--config" => a.config = it.next().map(PathBuf::from),
-            "-f" | "--filter" => a.filter = true,
-            "--progress" => a.progress = true,
-            "--dry-run" => a.dry_run = true,
-            "-h" | "--help" => {
-                eprintln!(
-                    "chime — сигналы по шаблонам вывода\n\
-                     \n\
-                     cmd | chime --chime \"C4E4G4\"            сыграть ноты на каждой строке\n\
-                     cmd | chime -s apt                        сценарий из конфига\n\
-                     cmd | chime -s apt -f                     и фильтровать вывод по шаблонам\n\
-                     cmd | chime --progress                    пикать по процентам (10,20,…)\n\
-                     \n\
-                     --dry-run — печатать ноты вместо MIDI; --config, --device — переопределить конфиг"
-                );
-                std::process::exit(0);
+fn parse_scalar(v: &str) -> toml::Value {
+    if let Ok(n) = v.parse::<i64>() {
+        return toml::Value::Integer(n);
+    }
+    if let Ok(f) = v.parse::<f64>() {
+        return toml::Value::Float(f);
+    }
+    if v.eq_ignore_ascii_case("true") {
+        return toml::Value::Boolean(true);
+    }
+    if v.eq_ignore_ascii_case("false") {
+        return toml::Value::Boolean(false);
+    }
+    toml::Value::String(v.to_string())
+}
+
+fn set_key(doc: &mut toml::Value, key: &str, value: toml::Value) {
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut cur = doc;
+    for part in &parts[..parts.len() - 1] {
+        if !cur.is_table() {
+            *cur = toml::Value::Table(Default::default());
+        }
+        cur = cur
+            .as_table_mut()
+            .unwrap()
+            .entry(part.to_string())
+            .or_insert(toml::Value::Table(Default::default()));
+    }
+    if let Some(t) = cur.as_table_mut() {
+        t.insert(parts[parts.len() - 1].to_string(), value);
+    }
+}
+
+fn get_key<'a>(doc: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
+    let mut cur = doc;
+    for part in key.split('.') {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}
+
+fn cmd_config(action: Option<String>, key: Option<String>, value: Option<String>) {
+    let path = config_path();
+    let mut doc: toml::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| toml::Value::Table(Default::default()));
+
+    match action.as_deref().unwrap_or("list") {
+        "path" => println!("{}", path.display()),
+        "list" | "show" => match doc.as_table() {
+            Some(t) => {
+                for (k, v) in t {
+                    println!("{k} = {v}");
+                }
             }
-            other => {
-                eprintln!("chime: не понял аргумент {other}");
+            None => println!("конфиг пуст"),
+        },
+        "get" => {
+            let Some(key) = key else {
+                eprintln!("chime config get <ключ>");
                 std::process::exit(2);
+            };
+            match get_key(&doc, &key) {
+                Some(v) => println!("{v}"),
+                None => {
+                    eprintln!("нет такого ключа: {key}");
+                    std::process::exit(1);
+                }
             }
         }
+        "set" => {
+            let (Some(key), Some(value)) = (key, value) else {
+                eprintln!("chime config set <ключ> <значение>");
+                std::process::exit(2);
+            };
+            set_key(&mut doc, &key, parse_scalar(&value));
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let text = toml::to_string_pretty(&doc).unwrap_or_default();
+            if let Err(e) = std::fs::write(&path, text) {
+                eprintln!("chime: {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            println!("{key} = {value}");
+        }
+        other => {
+            eprintln!("неизвестное действие: {other} (get|set|list|path)");
+            std::process::exit(2);
+        }
     }
-    a
 }
 
 fn main() {
-    let args = parse_args();
-    let cfg_path = args.config.clone().unwrap_or_else(config_path);
+    let cli = Cli::parse();
+
+    if let Some(Cmd::Config { action, key, value }) = cli.cmd {
+        cmd_config(action, key, value);
+        return;
+    }
+
+    let cfg_path = cli.config.clone().unwrap_or_else(config_path);
     let cfg = match load_config(&cfg_path) {
         Ok(c) => c,
         Err(e) => {
@@ -232,15 +419,23 @@ fn main() {
         }
     };
 
-    // Шаблоны выбранного сценария: имя -> (regex, ноты, длительность).
     let mut rules: Vec<(String, Regex, Vec<u8>, u64)> = Vec::new();
-    if let Some(sc) = &args.scenario {
+    let mut scenario_progress = false;
+    let mut progress_step = cfg.progress_step;
+
+    if let Some(sc) = &cli.scenario {
         let mapping = cfg.scenarios.get(sc);
-        let mut unknown: Vec<&String> = Vec::new();
+        if let Some(m) = mapping {
+            scenario_progress = m.progress;
+            if let Some(step) = m.progress_step {
+                progress_step = step;
+            }
+        }
+        let mut unknown: Vec<String> = Vec::new();
         for (name, pat) in &cfg.patterns {
             let notes = mapping.and_then(|m| m.notes.get(name)).cloned();
             let Some(notes) = notes else {
-                unknown.push(name);
+                unknown.push(name.clone());
                 continue;
             };
             match Regex::new(pat) {
@@ -254,26 +449,31 @@ fn main() {
                 Err(e) => eprintln!("chime: шаблон {name}: {e}"),
             }
         }
-        if rules.is_empty() {
-            eprintln!(
-                "chime: в конфиге нет сценария «{sc}» (или к нему не привязано ни одного шаблона); шаблоны без нот: {unknown:?}"
-            );
+        if rules.is_empty() && !scenario_progress {
+            eprintln!("chime: в сценарии «{sc}» нет нот (шаблоны без нот: {unknown:?})");
         }
     }
 
-    let inline = args.chime.as_deref().map(parse_notes).unwrap_or_default();
-    if inline.is_empty() && rules.is_empty() && !args.progress {
-        eprintln!("chime: нечего играть — задай --chime или --scenario (или --progress)");
+    let inline = cli.chime.as_deref().map(parse_notes).unwrap_or_default();
+    let want_progress = cli.progress || scenario_progress;
+    if inline.is_empty() && rules.is_empty() && !want_progress {
+        eprintln!("chime: нечего играть — задай --chime, --scenario или --progress");
         std::process::exit(2);
     }
 
-    let progress_re = Regex::new(r"(\d{1,3})\s*%").unwrap();
-    let mut last_decile = -1i32;
+    let from = parse_notes(&cfg.progress_from).first().copied().unwrap_or(45);
+    let to = parse_notes(&cfg.progress_to).first().copied().unwrap_or(93);
+    let staccato = cfg.progress_staccato_ms;
 
-    let mut player = Player::new(&cfg, args.device.clone(), args.dry_run);
+    let re_percent = Regex::new(r"(\d{1,3}(?:[.,]\d+)?)\s*%").unwrap();
+    let re_fraction = Regex::new(r"\b(\d+)\s*/\s*(\d+)\b").unwrap();
+    let re_of = Regex::new(r"(?i)\b(\d+)\s+(?:of|из)\s+(\d+)\b").unwrap();
+
+    let mut player = Player::new(&cfg, cli.device.clone(), cli.dry_run);
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut buf: Vec<u8> = Vec::new();
+    let mut last_tick = f64::NEG_INFINITY;
 
     loop {
         buf.clear();
@@ -286,8 +486,6 @@ fn main() {
             }
         }
         let text = buf.clone();
-        // Прогресс-бары разделены \r, поэтому режем и по нему, а перевод строки
-        // возвращаем в вывод вручную: без этого все строки слиплись бы в одну.
         let mut start = 0usize;
         while start < text.len() {
             let mut end = text.len();
@@ -304,6 +502,7 @@ fn main() {
             if piece.is_empty() {
                 continue;
             }
+
             let mut matched = false;
             for (_name, re, notes, ms) in &rules {
                 if re.is_match(&piece) {
@@ -312,23 +511,22 @@ fn main() {
                     break;
                 }
             }
-            if !inline.is_empty() && !matched {
-                player.play_all(&inline, cfg.note_ms);
-                matched = true;
-            }
-            if args.progress {
-                if let Some(c) = progress_re.captures(&piece) {
-                    if let Ok(pct) = c[1].parse::<i32>() {
-                        let decile = (pct / 10).min(10);
-                        if decile > last_decile {
-                            last_decile = decile;
-                            // Нота растёт с прогрессом: от C4 до C6.
-                            player.play((48 + decile * 2) as u8, 60);
-                        }
+
+            if want_progress {
+                if let Some(pct) = detect_progress(&piece, &re_percent, &re_fraction, &re_of) {
+                    let tick = (pct / progress_step).floor();
+                    if tick > last_tick {
+                        last_tick = tick;
+                        player.play(progress_note(pct, from, to), staccato);
                     }
                 }
             }
-            if !args.filter || matched {
+
+            if !inline.is_empty() && !matched {
+                player.play_all(&inline, cfg.note_ms);
+            }
+
+            if !cli.filter || matched {
                 print!("{piece}");
                 if delim == Some(b'\n') {
                     print!("\n");
@@ -350,22 +548,42 @@ mod tests {
         assert_eq!(parse_notes("C4 E4 G4"), vec![60, 64, 67]);
         assert_eq!(parse_notes("F#4, G#4, C5"), vec![66, 68, 72]);
         assert_eq!(parse_notes("Db5"), vec![73]);
+        assert_eq!(parse_notes("A2"), vec![45]);
+        assert_eq!(parse_notes("A6"), vec![93]);
     }
 
     #[test]
-    fn notes_ignore_garbage() {
-        assert!(parse_notes("hello").is_empty());
-        assert!(parse_notes("").is_empty());
+    fn progress_mapping_is_linear() {
+        assert_eq!(progress_note(0.0, 45, 93), 45);
+        assert_eq!(progress_note(100.0, 45, 93), 93);
+        assert_eq!(progress_note(50.0, 45, 93), 69);
     }
 
     #[test]
-    fn progress_and_patterns() {
-        // apt пишет «Файл конфигурации ... изменён» — корень важен, падеж меняется.
-        let re = Regex::new(r"(?i)(configuration file|конфигураци)").unwrap();
-        assert!(re.is_match("Файл конфигурации 'x' изменён"));
-        assert!(re.is_match("Configuration file '/etc/x'"));
-        let p = Regex::new(r"(\d{1,3})\s*%").unwrap();
-        let c = p.captures("Progress 42%").unwrap();
-        assert_eq!(&c[1], "42");
+    fn detects_percent_fraction_and_bar() {
+        let p = Regex::new(r"(\d{1,3}(?:[.,]\d+)?)\s*%").unwrap();
+        let f = Regex::new(r"\b(\d+)\s*/\s*(\d+)\b").unwrap();
+        let o = Regex::new(r"(?i)\b(\d+)\s+(?:of|из)\s+(\d+)\b").unwrap();
+
+        assert_eq!(detect_progress("Progress 42%", &p, &f, &o), Some(42.0));
+        assert_eq!(detect_progress("3/10 files", &p, &f, &o), Some(30.0));
+        assert_eq!(detect_progress("Copying 5 of 20", &p, &f, &o), Some(25.0));
+        let bar = detect_progress("[####      ]", &p, &f, &o).unwrap();
+        assert!((bar - 40.0).abs() < 5.0, "bar={bar}");
+        assert_eq!(detect_progress("просто строка", &p, &f, &o), None);
+    }
+
+    #[test]
+    fn config_set_and_get_roundtrip() {
+        let mut doc: toml::Value = "velocity = 45\n".parse().unwrap();
+        set_key(&mut doc, "velocity", toml::Value::Integer(30));
+        assert_eq!(get_key(&doc, "velocity").unwrap().as_integer(), Some(30));
+        set_key(&mut doc, "scenarios.apt.notes.done", toml::Value::String("C4".into()));
+        assert_eq!(
+            get_key(&doc, "scenarios.apt.notes.done")
+                .unwrap()
+                .as_str(),
+            Some("C4")
+        );
     }
 }

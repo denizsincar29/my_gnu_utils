@@ -5,6 +5,7 @@
 //! системным буфером обмена, пути дополнительно кладутся как file://-ссылки
 //! в X11 или Wayland, и тогда файловый менеджер вставляет их сам.
 
+use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -258,31 +259,52 @@ fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "clip — копирование и вырезание файлов из терминала\n\
-         \n\
-         clip copy <файл>...      положить файлы в буфер (копировать)\n\
-         clip cut  <файл>...      положить файлы в буфер (вырезать)\n\
-         clip append <файл>...    добавить файлы к текущему буферу\n\
-         clip paste [каталог]     вставить в каталог (по умолчанию текущий)\n\
-         clip show                показать, что в буфере\n\
-         clip clear               очистить буфер\n\
-         \n\
-         Состояние: $TMPDIR/clipboard, конфиг: /etc/my_gnu/clip.toml"
-    );
-    std::process::exit(2)
+#[derive(Parser)]
+#[command(name = "clip", about = "Копирование и вырезание файлов из терминала", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Положить файлы в буфер (копировать)
+    Copy { files: Vec<String> },
+    /// Положить файлы в буфер (вырезать)
+    Cut { files: Vec<String> },
+    /// Добавить файлы к текущему буферу
+    Append { files: Vec<String> },
+    /// Вставить в каталог (по умолчанию текущий)
+    Paste { dir: Option<String> },
+    /// Показать, что в буфере
+    Show,
+    /// Очистить буфер
+    Clear,
+    /// Показать или изменить настройки
+    Config {
+        /// get | set | list | path
+        action: Option<String>,
+        /// Ключ (точечный путь)
+        key: Option<String>,
+        /// Значение для set
+        value: Option<String>,
+    },
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        usage();
-    }
-    let cmd = args[1].as_str();
-    let rest = &args[2..];
-
-    let result = run(cmd, rest);
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        Cmd::Config { action, key, value } => {
+            config_cmd(action, key, value);
+            Ok(())
+        }
+        Cmd::Copy { files } => run("copy", &files),
+        Cmd::Cut { files } => run("cut", &files),
+        Cmd::Append { files } => run("append", &files),
+        Cmd::Paste { dir } => run("paste", &dir.into_iter().collect::<Vec<_>>()),
+        Cmd::Show => run("show", &[]),
+        Cmd::Clear => run("clear", &[]),
+    };
 
     if let Err(e) = result {
         eprintln!("clip: {e}");
@@ -368,8 +390,103 @@ fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
             println!("буфер очищен");
             Ok(())
         }
-        "-h" | "--help" | "help" => usage(),
         other => Err(format!("неизвестная команда: {other}")),
+    }
+}
+
+fn parse_scalar(v: &str) -> toml::Value {
+    if let Ok(n) = v.parse::<i64>() {
+        return toml::Value::Integer(n);
+    }
+    if let Ok(f) = v.parse::<f64>() {
+        return toml::Value::Float(f);
+    }
+    if v.eq_ignore_ascii_case("true") {
+        return toml::Value::Boolean(true);
+    }
+    if v.eq_ignore_ascii_case("false") {
+        return toml::Value::Boolean(false);
+    }
+    toml::Value::String(v.to_string())
+}
+
+fn set_key(doc: &mut toml::Value, key: &str, value: toml::Value) {
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut cur = doc;
+    for part in &parts[..parts.len() - 1] {
+        if !cur.is_table() {
+            *cur = toml::Value::Table(Default::default());
+        }
+        cur = cur
+            .as_table_mut()
+            .unwrap()
+            .entry(part.to_string())
+            .or_insert(toml::Value::Table(Default::default()));
+    }
+    if let Some(t) = cur.as_table_mut() {
+        t.insert(parts[parts.len() - 1].to_string(), value);
+    }
+}
+
+fn get_key<'a>(doc: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
+    let mut cur = doc;
+    for part in key.split('.') {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}
+
+/// `clip config get|set|list|path` — правка конфига без открытия редактора.
+fn config_cmd(action: Option<String>, key: Option<String>, value: Option<String>) {
+    let path = config_path();
+    let mut doc: toml::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| toml::Value::Table(Default::default()));
+
+    match action.as_deref().unwrap_or("list") {
+        "path" => println!("{}", path.display()),
+        "list" | "show" => match doc.as_table() {
+            Some(t) => {
+                for (k, v) in t {
+                    println!("{k} = {v}");
+                }
+            }
+            None => println!("конфиг пуст"),
+        },
+        "get" => {
+            let Some(key) = key else {
+                eprintln!("clip config get <ключ>");
+                std::process::exit(2);
+            };
+            match get_key(&doc, &key) {
+                Some(v) => println!("{v}"),
+                None => {
+                    eprintln!("нет такого ключа: {key}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "set" => {
+            let (Some(key), Some(value)) = (key, value) else {
+                eprintln!("clip config set <ключ> <значение>");
+                std::process::exit(2);
+            };
+            set_key(&mut doc, &key, parse_scalar(&value));
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let text = toml::to_string_pretty(&doc).unwrap_or_default();
+            if let Err(e) = fs::write(&path, text) {
+                eprintln!("clip: {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            println!("{key} = {value}");
+        }
+        other => {
+            eprintln!("неизвестное действие: {other} (get|set|list|path)");
+            std::process::exit(2);
+        }
     }
 }
 

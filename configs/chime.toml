@@ -10,8 +10,15 @@
 # Посмотреть: ls /dev/snd/midi*
 device = "midiC4D0"
 
-velocity = 100   # громкость нот, 0-127
+velocity = 45    # громкость нот, 0-127
 note_ms = 180    # длительность ноты по умолчанию, мс
+
+# Прогресс: линейно от progress_from (0 %) до progress_to (100 %), стаккато.
+# Пищит на каждом шаге progress_step процентов: 1, 2, 5, 10…
+progress_from = "A2"
+progress_to = "A6"
+progress_staccato_ms = 50
+progress_step = 5.0
 
 [patterns]
 # apt спрашивает, что делать с изменённым конфиг-файлом
@@ -22,6 +29,8 @@ apt_done = '(?i)^(Настройка|Setting up) \S+'
 error = '(?i)(\berror\b|ошибка|failed|не удалось|cannot|невозможно)'
 # проценты в прогрессе (используется с --progress)
 progress = '(\d{1,3})\s*%'
+# конец работы команды
+done = '(?i)^(готово|done|завершено|успешно завершено)'
 
 # Сценарий: имя -> что играть на какой шаблон.
 [scenarios.apt.notes]
@@ -33,3 +42,19 @@ error = "C3"
 [scenarios.apt.ms]
 apt_config_question = 70
 apt_done = 260
+
+# Включить озвучку процентов в этом сценарии (apt печатает «45%»):
+# progress = true
+# progress_step = 10.0
+
+# Пример сценария для rsync: прогресс включён, ошибки — низкой нотой.
+[scenarios.rsync]
+progress = true
+
+[scenarios.rsync.notes]
+error = "C3"
+
+# Пример для сборки: конец и ошибка.
+[scenarios.make.notes]
+error = "C3"
+done = "C4 E4 G4"

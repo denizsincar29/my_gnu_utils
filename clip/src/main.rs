@@ -190,6 +190,8 @@ fn push_system_clipboard(mode: Mode, paths: &[PathBuf]) {
         let ok = Command::new("wl-copy")
             .args(["--type", "text/uri-list"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .and_then(|mut c| {
                 c.stdin.as_mut().unwrap().write_all(list.as_bytes())?;
@@ -212,9 +214,14 @@ fn push_system_clipboard(mode: Mode, paths: &[PathBuf]) {
                 format!("cut\n{}", uris.join("\n")),
             ),
         };
+        // xclip уходит в фон и живёт, пока буфер кому-то нужен. Его stdout
+        // и stderr обязательно отвязываем от наших: иначе ssh-сессия (или
+        // конвейер) ждёт закрытия пайпа и висит.
         let _ = Command::new("xclip")
             .args(["-selection", "clipboard", "-t", target, "-i"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .and_then(|mut c| {
                 c.stdin.as_mut().unwrap().write_all(payload.as_bytes())?;

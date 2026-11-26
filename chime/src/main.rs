@@ -31,7 +31,7 @@ struct Cli {
     filter: bool,
 
     /// Пикать по прогрессу (проценты, дроби, полоски)
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     progress: bool,
 
     /// Печатать ноты вместо MIDI
